@@ -1,10 +1,10 @@
 # CRAN Feed
 
-Tracks new, updated, and removed packages on [CRAN](https://cran.r-project.org) every 6 hours. Each run produces a SQLite database (`feed.db`) published as a GitHub release asset.
+Tracks new, updated, and removed packages on [CRAN](https://cran.r-project.org) every 6 hours. Each run publishes a SQLite database, `feed.db` (about 100 MB, not compressed), as a GitHub release.
 
-The `packages` table holds the current snapshot of all CRAN packages. The `package_versions` table is an append-only event log recording every addition, update, and removal. The `reverse_dependencies` table maps each package to the packages that depend on it.
+The `packages` table holds every package on CRAN now. The `package_versions` table is a log of additions, updates, and removals. The `reverse_dependencies` table maps each package to the packages that depend on it. The `package_version_history` table lists releases with their dates and download sizes.
 
-The package list is CRAN's `PACKAGES` index read with only the duplicates filter, so a package that declares `OS_type: windows`, or that needs a newer R than the runner, is tracked like any other. A package listed for the first time whose first release is more than 30 days old was hidden rather than new: its releases in `package_version_history` become its events, dated to their publication days, so it is never reported as a new package. When the archive backfill has not walked a package that has no events yet, the update first reads its CRAN archive listing, adds the archived releases to `package_version_history` and marks the package as walked, so the first event is its real first release. A listing that fails to load is tried again a few times with a longer wait each time, except a 404, which means the package has no archive. If it still cannot be read the update stops and the next one tries again.
+For CRAN's data together with the other R Observatory sources, use [r-observatory/data](https://github.com/r-observatory/data) or the site, [observe.rstats.dev](https://observe.rstats.dev).
 
 ## Data Access
 
@@ -13,12 +13,13 @@ The package list is CRAN's `PACKAGES` index read with only the duplicates filter
 **CLI:**
 
 ```bash
-gh release download latest --repo r-observatory/cran-feed --pattern "feed.db"
+gh release download --repo r-observatory/cran-feed --pattern "feed.db"
 ```
 
 **R:**
 
 ```r
+options(timeout = 600)  # R stops a download after 60 seconds otherwise
 download.file(
   "https://github.com/r-observatory/cran-feed/releases/latest/download/feed.db",
   "feed.db", mode = "wb"
@@ -33,6 +34,16 @@ urllib.request.urlretrieve(
     "https://github.com/r-observatory/cran-feed/releases/latest/download/feed.db",
     "feed.db"
 )
+
+import sqlite3
+con = sqlite3.connect("feed.db")
+print(con.execute("""
+    SELECT package, version, event_type, detected_at
+    FROM package_versions
+    ORDER BY detected_at DESC
+    LIMIT 10
+""").fetchall())
+con.close()
 ```
 
 ### Example R Queries
@@ -68,6 +79,17 @@ dbGetQuery(con, "
 dbDisconnect(con)
 ```
 
+## What to know before you use it
+
+- Recording began on 2026-03-10. Events from before then were rebuilt from the dates of CRAN's tarballs, so they have the day of publication and no time (`T00:00:00Z`), and there is no `removed` event before March 2026. For earlier removals, with CRAN's reasons, use [cran-archive](https://github.com/r-observatory/cran-archive).
+- About 5,100 packages that were already on CRAN that day have their `new` event at `2026-03-10T12:42:26Z`, and `first_published` takes that value. It is not when they were first published: for those, use the earliest `published` in `package_version_history`.
+- `removal_reason` is always `no longer on CRAN` here. In `observatory.db` it is replaced by CRAN's own reason where there is one.
+- `is_archived` is always 0: a package that leaves CRAN leaves `packages`.
+- `reverse_dependencies` also has rows for the packages that ship with R, such as `methods` and `stats`, and one row per kind of dependency, so count with `DISTINCT rev_package`.
+- `package_version_history` does not have every release; see below.
+
+A package that declares `OS_type: windows`, or that needs a newer R than the one the pipeline runs, is tracked like any other. A package listed for the first time whose first release is more than 30 days old was hidden rather than new, so it gets its past releases as events instead of one `new` event dated today.
+
 ## Schema
 
 ### packages
@@ -89,7 +111,7 @@ dbDisconnect(con)
 | published | TEXT | |
 | cran_url | TEXT | |
 | first_published | TEXT | Earliest "new" event |
-| is_archived | INTEGER | DEFAULT 0 |
+| is_archived | INTEGER | Always 0 |
 | updated_at | TEXT | |
 
 ### package_versions
@@ -101,7 +123,7 @@ dbDisconnect(con)
 | version | TEXT | |
 | event_type | TEXT | NOT NULL (new, updated, removed) |
 | previous_version | TEXT | |
-| removal_reason | TEXT | |
+| removal_reason | TEXT | `no longer on CRAN` on a removal, NULL otherwise |
 | detected_at | TEXT | NOT NULL |
 | published | TEXT | |
 
@@ -120,12 +142,13 @@ Index: `idx_revdep_pkg`
 
 ### package_version_history
 
-Every release of every package, with the size of its **compressed** `.tar.gz` as
-CRAN serves it. This is the only place that size is recorded anywhere in the
-pipeline: the code-metrics streams measure uncompressed source bytes, which is a
+Releases with the size of their **compressed** `.tar.gz` as CRAN's listing rounds
+it. The code-metrics streams measure uncompressed source bytes, which is a
 different quantity (a median of ~2545x this column across the releases both
 cover, where a KB-to-bytes conversion would be a flat 1024x). Do not treat the
-two as interchangeable.
+two as interchangeable. For the exact size in bytes and the hashes of every
+source tarball on CRAN, use `cran_tarballs` in
+[cran-archive](https://github.com/r-observatory/cran-archive).
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -138,33 +161,35 @@ two as interchangeable.
 PRIMARY KEY: (package, version)
 Indexes: `idx_pvh_package`, `idx_pvh_published`
 
-Filled from two directions, and the difference matters if you are reasoning
-about coverage:
+Filled from two directions:
 
-- **Current releases** are refreshed on every 6-hourly update from CRAN's
-  `/src/contrib/` index, so the newest release of every package CRAN currently
-  ships is present and current.
-- **Older releases** are backfilled by the manual
+- **Current releases** are read on every 6-hourly update from CRAN's
+  `/src/contrib/` index, so the newest release of every package on CRAN is
+  there.
+- **Older releases** come from the manual
   `Backfill Version History (CRAN archive)` workflow, which walks
-  `/src/contrib/Archive/<pkg>/` one package at a time. That pass has never
-  covered every package, so **history is incomplete for packages it has not
-  reached**, and `manifest.json` reports `complete: false` for as long as that
-  is true. `version_history_backfill` records which packages it has walked, and
-  `version_history_backfill_state` records that its one-time seed from
-  `package_version_history` has happened, so a feed.db rebuilt from scratch
-  cannot seed a second time off the current-release refresh and conclude that
-  every package is already crawled.
+  `/src/contrib/Archive/<pkg>/` one package at a time and has not covered every
+  package. `version_history_backfill` lists the packages it has walked, and
+  `manifest.json` reports `complete: false`.
 
-A historical caveat, since it is visible in older release assets: between
-2026-03-10 and 2026-08-15 this table was frozen. Its only writer was the manual
-archive workflow, which skips any package that already has a row, so no run of
-it could record a new release of an established package. Rows in that window are
-correct but the table is missing releases published during it, until the current
-release of each package overwrites the gap.
+On 2026-12-24 the table lacked 34,249 of the 211,851 source tarballs CRAN lists.
+Most belong to packages that have left CRAN, but 1,850 packages on CRAN miss at
+least one release. About 2,600 of the missing ones are from March to July 2026,
+when only the archive workflow wrote this table and it skipped packages it
+already knew. The update has recorded new releases since 2026-08-15, but it does
+not go back for those.
+
+`version_history_backfill_state` records that the list of walked packages was
+seeded once, so that a feed.db rebuilt from scratch does not take every package
+for already walked.
 
 ## Update Schedule
 
-The database is rebuilt every 6 hours via GitHub Actions (`0 */6 * * *`). Each run creates a new release tagged with a timestamp. That cycle also refreshes `package_version_history` for current releases; the CRAN archive backfill behind it is a separate, manual workflow.
+A run starts every 6 hours, at 00:00, 06:00, 12:00 and 18:00 UTC, and publishes a new release about 6 minutes later, tagged `vYYYYMMDD-HHMMSS`. Earlier releases stay. The archive backfill of `package_version_history` is a separate, manual workflow.
+
+To see how fresh the data is, read `generated_at` in [manifest.json](https://github.com/r-observatory/cran-feed/releases/latest/download/manifest.json), which also lists the rows per table and the size and sha256 of `feed.db`.
+
+For maintainers: when a package has no events yet and the backfill has not walked it, the update first reads its CRAN archive listing, adds the archived releases to `package_version_history` and marks the package as walked, so its first event is its real first release. A listing that fails to load is tried again a few times with a longer wait each time, except a 404, which means the package has no archive. If it still cannot be read the update stops and the next one tries again.
 
 ## License
 

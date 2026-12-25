@@ -14,6 +14,7 @@ library(RSQLite)
   if (length(f) == 1L && nzchar(f)) dirname(normalizePath(f)) else "scripts"
 }
 source(file.path(.script_dir, "helpers.R"))
+source(file.path(.script_dir, "dictionary.R"))
 
 # ---------------------------------------------------------------------------
 # CLI argument: path to the SQLite database
@@ -411,6 +412,22 @@ tryCatch({
 })
 
 # ---------------------------------------------------------------------------
+# What each table and column means, from dictionary.csv
+# ---------------------------------------------------------------------------
+# A fault in that file leaves the last release's descriptions in place and never
+# fails the run.
+cat("Writing data_dictionary ...\n")
+n_described <- 0L
+tryCatch({
+  dictionary <- read_dictionary(file.path(.script_dir, "..", "dictionary.csv"))
+  changed <- write_dictionary(con, dictionary)
+  n_described <- nrow(dictionary)
+  cat("  ->", n_described, "descriptions,", if (changed) "written" else "unchanged", "\n")
+}, error = function(e) {
+  cat("::warning::data_dictionary not written: ", conditionMessage(e), "\n", sep = "")
+})
+
+# ---------------------------------------------------------------------------
 # Release notes
 # ---------------------------------------------------------------------------
 cat("Writing release notes ...\n")
@@ -432,6 +449,7 @@ notes <- paste0(
   "| Total packages | ", total_pkgs, " |\n",
   "| Total events | ", total_events, " |\n",
   "| Reverse dependencies | ", revdep_count, " |\n",
+  "| Column descriptions | ", n_described, " |\n",
   "| DB size | ", db_size_mb, " MB |\n"
 )
 

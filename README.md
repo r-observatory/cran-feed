@@ -183,6 +183,10 @@ not go back for those.
 seeded once, so that a feed.db rebuilt from scratch does not take every package
 for already walked.
 
+### data_dictionary
+
+What each table and column means.
+
 ## Update Schedule
 
 A run starts every 6 hours, at 00:00, 06:00, 12:00 and 18:00 UTC, and publishes a new release about 6 minutes later, tagged `vYYYYMMDD-HHMMSS`. Earlier releases stay. The archive backfill of `package_version_history` is a separate, manual workflow.

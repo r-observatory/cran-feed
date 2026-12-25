@@ -193,7 +193,7 @@ For maintainers: when a package has no events yet and the backfill has not walke
 
 ## License
 
-The data comes from [CRAN](https://cran.r-project.org/). This pipeline code is available under the MIT License.
+The data originates from CRAN. This pipeline code is available under the MIT License.
 
 ## Feedback
 

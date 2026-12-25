@@ -14,6 +14,7 @@ library(RSQLite)
   if (length(f) == 1L && nzchar(f)) dirname(normalizePath(f)) else "scripts"
 }
 source(file.path(.script_dir, "helpers.R"))
+source(file.path(.script_dir, "dictionary.R"))
 
 # ---------------------------------------------------------------------------
 # CLI argument: path to the SQLite database
@@ -411,6 +412,20 @@ tryCatch({
 })
 
 # ---------------------------------------------------------------------------
+# What each table and column means, from dictionary.csv
+# ---------------------------------------------------------------------------
+# A fault in that file leaves the last release's descriptions in place and never
+# fails the run.
+cat("Writing data_dictionary ...\n")
+tryCatch({
+  dictionary <- read_dictionary(file.path(.script_dir, "..", "dictionary.csv"))
+  changed <- write_dictionary(con, dictionary)
+  cat("  ->", nrow(dictionary), "descriptions,", if (changed) "written" else "unchanged", "\n")
+}, error = function(e) {
+  cat("::warning::data_dictionary not written: ", conditionMessage(e), "\n", sep = "")
+})
+
+# ---------------------------------------------------------------------------
 # Release notes
 # ---------------------------------------------------------------------------
 cat("Writing release notes ...\n")
@@ -418,6 +433,9 @@ cat("Writing release notes ...\n")
 total_pkgs   <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM packages")$n
 total_events <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM package_versions")$n
 revdep_count <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM reverse_dependencies")$n
+n_described  <- if (dbExistsTable(con, "data_dictionary")) {
+  dbGetQuery(con, "SELECT COUNT(*) AS n FROM data_dictionary")$n
+} else 0L
 db_size_mb   <- round(file.info(db_path)$size / 1024 / 1024, 2)
 
 notes <- paste0(
@@ -432,6 +450,7 @@ notes <- paste0(
   "| Total packages | ", total_pkgs, " |\n",
   "| Total events | ", total_events, " |\n",
   "| Reverse dependencies | ", revdep_count, " |\n",
+  "| Column descriptions | ", n_described, " |\n",
   "| DB size | ", db_size_mb, " MB |\n"
 )
 

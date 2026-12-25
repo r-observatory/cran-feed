@@ -417,12 +417,10 @@ tryCatch({
 # A fault in that file leaves the last release's descriptions in place and never
 # fails the run.
 cat("Writing data_dictionary ...\n")
-n_described <- 0L
 tryCatch({
   dictionary <- read_dictionary(file.path(.script_dir, "..", "dictionary.csv"))
   changed <- write_dictionary(con, dictionary)
-  n_described <- nrow(dictionary)
-  cat("  ->", n_described, "descriptions,", if (changed) "written" else "unchanged", "\n")
+  cat("  ->", nrow(dictionary), "descriptions,", if (changed) "written" else "unchanged", "\n")
 }, error = function(e) {
   cat("::warning::data_dictionary not written: ", conditionMessage(e), "\n", sep = "")
 })
@@ -435,6 +433,9 @@ cat("Writing release notes ...\n")
 total_pkgs   <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM packages")$n
 total_events <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM package_versions")$n
 revdep_count <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM reverse_dependencies")$n
+n_described  <- if (dbExistsTable(con, "data_dictionary")) {
+  dbGetQuery(con, "SELECT COUNT(*) AS n FROM data_dictionary")$n
+} else 0L
 db_size_mb   <- round(file.info(db_path)$size / 1024 / 1024, 2)
 
 notes <- paste0(

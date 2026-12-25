@@ -48,5 +48,6 @@ test_that("a dictionary that cannot be read is a warning, and the last one stays
   expect_equal(.db_query(dir, "SELECT description FROM data_dictionary")$description,
                "One row per package.")
   expect_equal(.db_query(dir, "SELECT COUNT(*) AS n FROM packages")$n, 4L)
-  expect_true("| Column descriptions | 0 |" %in% readLines(file.path(dir, "release_notes.md")))
+  # The notes count the descriptions that are still there.
+  expect_true("| Column descriptions | 1 |" %in% readLines(file.path(dir, "release_notes.md")))
 })

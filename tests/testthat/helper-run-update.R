@@ -21,6 +21,12 @@ archive_entry <- function(path, size, mtime) {
   data.frame(size = size, isdir = FALSE, mtime = as.POSIXct(mtime, tz = "UTC"), row.names = path)
 }
 
+.db_execute <- function(dir, ...) {
+  con <- DBI::dbConnect(RSQLite::SQLite(), file.path(dir, "feed.db"))
+  on.exit(DBI::dbDisconnect(con))
+  for (sql in c(...)) DBI::dbExecute(con, sql)
+}
+
 .db_query <- function(dir, sql) {
   con <- DBI::dbConnect(RSQLite::SQLite(), file.path(dir, "feed.db"))
   on.exit(DBI::dbDisconnect(con))

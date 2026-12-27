@@ -121,16 +121,6 @@ cran_db <- tryCatch(
 )
 cat("  ->", nrow(cran_db), "packages from CRAN_package_db()\n")
 
-cat("Reading CRAN's archive index ...\n")
-archived <- tryCatch(
-  archive_releases(read_archive_index()),
-  error = function(e) {
-    message("ERROR: ", conditionMessage(e))
-    quit(status = 1)
-  }
-)
-cat("  ->", nrow(archived), "archived releases\n")
-
 # CRAN_package_db() can return duplicate rows for recommended packages;
 # keep only the first occurrence of each package name.
 cran_db <- cran_db[!duplicated(cran_db$Package), ]
@@ -138,6 +128,17 @@ rownames(cran_db) <- cran_db$Package
 
 # Current package names from available.packages
 current_names <- as.character(ap[, "Package"])
+
+# NULL when the index cannot be used, which stops the run only as long as the
+# archive has never been added.
+cat("Reading CRAN's archive index ...\n")
+archived <- tryCatch(
+  read_archived_releases(con, length(current_names)),
+  error = function(e) {
+    message("ERROR: ", conditionMessage(e))
+    quit(status = 1)
+  }
+)
 
 # ---------------------------------------------------------------------------
 # Load previous state from DB
@@ -199,9 +200,16 @@ insert_event <- function(pkg, version, event_type, previous_version = NA,
 }
 
 # The releases in CRAN's archive that package_version_history lacks. They are
-# old, so they get no event.
-n_archived <- add_archived_releases(con, archived)
-cat("Older releases added to package_version_history:", n_archived, "\n")
+# old, so they get no event. They come first, because the events of a package
+# listed for the first time are made from its history.
+if (!is.null(archived)) {
+  n_archived <- add_archived_releases(con, archived)
+  cat("Older releases added to package_version_history:", n_archived, "of", nrow(archived), "\n")
+  # The working list of the walk that read the archive before. While it is
+  # there, archive_added_before() is FALSE.
+  invisible(dbExecute(con, "DROP TABLE IF EXISTS version_history_backfill"))
+  invisible(dbExecute(con, "DROP TABLE IF EXISTS version_history_backfill_state"))
+}
 
 # A package listed for the first time that was released long ago (kept out
 # until now by a listing filter) gets its history as events, not a "new" one.
@@ -408,11 +416,6 @@ tryCatch({
   cat("  -> Refresh skipped:", conditionMessage(e), "\n")
 })
 
-# The working list of a walk through CRAN's archive that no longer takes place.
-# Releases up to December 2026 carry it.
-invisible(dbExecute(con, "DROP TABLE IF EXISTS version_history_backfill"))
-invisible(dbExecute(con, "DROP TABLE IF EXISTS version_history_backfill_state"))
-
 # ---------------------------------------------------------------------------
 # What each table and column means, from dictionary.csv
 # ---------------------------------------------------------------------------
@@ -485,15 +488,16 @@ invisible(dbExecute(con, "PRAGMA wal_checkpoint(TRUNCATE)"))
 dbDisconnect(con)
 
 # complete = the DB holds the full, non-partial dataset. This run always
-# rebuilds `packages` and `reverse_dependencies` in full, carries the complete
-# accumulated `package_versions` event log, and has added every release in
-# CRAN's archive to `package_version_history`. So what it can lack are current
-# releases, when /src/contrib/ could not be read. Freshness is tracked
+# rebuilds `packages` and `reverse_dependencies` in full and carries the
+# complete accumulated `package_versions` event log. What it can lack are rows of
+# `package_version_history`: current releases when /src/contrib/ could not be
+# read, older ones when the archive index could not. Freshness is tracked
 # separately via the manifest's generated_at and the db_sha256 fingerprint.
 # publish_manifest() first refuses a run that lost history the previous release
 # had.
 manifest_path <- file.path(dirname(db_path), "manifest.json")
-core <- publish_manifest(db_path, prior_manifest, manifest_path, complete = current_read)
+core <- publish_manifest(db_path, prior_manifest, manifest_path,
+                         complete = current_read && !is.null(archived))
 cat("  -> Wrote", manifest_path, "with sha256", core$db_sha256, "\n")
 
 cat("Done. DB size:", db_size_mb, "MB\n")

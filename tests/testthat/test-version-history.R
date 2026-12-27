@@ -215,6 +215,62 @@ test_that("read_archive_index gives up after the last wait", {
   expect_equal(seen$slept, c(5, 15, 45))
 })
 
+test_that("archive_releases says what is wrong with an index of another form", {
+  entry <- .archive_index$cli
+  expect_error(archive_releases(NULL), "it is not a list of packages")
+  expect_error(archive_releases(list()), "it is not a list of packages")
+  expect_error(archive_releases(list(entry)), "it is not a list of packages")
+  expect_error(archive_releases(list(cli = entry, gone = NULL)),
+               "its entry for gone is not a table of files with size and mtime")
+  expect_error(archive_releases(list(cli = entry["size"])),
+               "its entry for cli is not a table of files with size and mtime")
+  expect_error(archive_releases(.archive_index["relax"]),
+               "none of its 1 files is named <package>/<package>_<version>.tar.gz")
+})
+
+# A feed.db whose history has `older` archived releases and one current one.
+.filled_db <- function(older) {
+  con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+  add_archived_releases(con, data.frame(package = "old", version = seq_len(older),
+                                        published = "2020-01-01", size_kb = 1))
+  refresh_current_versions(con, parse_cran_listing(contrib_line("abc", "2.2.2", "2024-06-01", "204K")))
+  con
+}
+
+.index_of <- function(n) {
+  list(old = archive_entry(sprintf("old/old_%d.tar.gz", seq_len(n)),
+                           rep(1024, n), rep("2020-01-01", n)))
+}
+
+test_that("an index with clearly fewer releases than the table has counts as not read", {
+  con <- .filled_db(100)
+  on.exit(DBI::dbDisconnect(con))
+  read <- function(n) read_archived_releases(con, n_current = 1, read = function() .index_of(n))
+  said <- capture.output(got <- read(94))
+  expect_null(got)
+  expect_match(said, "^::warning::.*it lists 94 releases, the table has 100 older ones")
+  expect_equal(nrow(read(95)), 95L)
+})
+
+test_that("an index that cannot be used is an error only before the first fill", {
+  broken <- function() stop("timed out")
+  con <- .filled_db(1)
+  on.exit(DBI::dbDisconnect(con))
+  said <- capture.output(got <- read_archived_releases(con, 1, read = broken))
+  expect_null(got)
+  expect_match(said, "^::warning::.*timed out")
+
+  # The last release before the first fill still has the walk's working list.
+  DBI::dbExecute(con, "CREATE TABLE version_history_backfill (package TEXT PRIMARY KEY)")
+  expect_error(read_archived_releases(con, 1, read = broken), "timed out")
+
+  fresh <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+  on.exit(DBI::dbDisconnect(fresh), add = TRUE)
+  expect_error(read_archived_releases(fresh, 1, read = broken), "timed out")
+  ensure_version_history(fresh)
+  expect_error(read_archived_releases(fresh, 1, read = broken), "timed out")
+})
+
 # --- the whole update -------------------------------------------------------
 
 test_that("an update fills in old releases without an event for any of them", {
@@ -222,10 +278,8 @@ test_that("an update fills in old releases without an event for any of them", {
   expect_equal(.run_update(dir)$status, 0L)
   events <- .db_query(dir, "SELECT * FROM package_versions ORDER BY id")
   # The tables of the walk this replaced, as the last release still has them.
-  con <- DBI::dbConnect(RSQLite::SQLite(), file.path(dir, "feed.db"))
-  DBI::dbExecute(con, "CREATE TABLE version_history_backfill (package TEXT PRIMARY KEY, crawled_at TEXT)")
-  DBI::dbExecute(con, "CREATE TABLE version_history_backfill_state (key TEXT PRIMARY KEY, value TEXT)")
-  DBI::dbDisconnect(con)
+  .db_execute(dir, "CREATE TABLE version_history_backfill (package TEXT PRIMARY KEY, crawled_at TEXT)",
+              "CREATE TABLE version_history_backfill_state (key TEXT PRIMARY KEY, value TEXT)")
 
   index <- file.path(dir, "archive.rds")
   saveRDS(.archive_index, index)
@@ -252,14 +306,74 @@ test_that("the manifest says complete only when both of CRAN's lists were read",
   expect_true(complete())
   expect_equal(.run_update(dir, down = "src/contrib/$")$status, 0L)
   expect_false(complete())
+  expect_equal(.run_update(dir, down = "archive.rds$")$status, 0L)
+  expect_false(complete())
 })
 
-test_that("an archive index that cannot be read stops the update before it writes", {
+test_that("an update without the archive index still records events and current releases", {
   dir <- withr::local_tempdir()
   expect_equal(.run_update(dir)$status, 0L)
+  .db_execute(dir, "UPDATE packages SET version = '3.6.5' WHERE name = 'cli'",
+              "DELETE FROM package_version_history WHERE package = 'cli'")
+  file.remove(file.path(dir, "manifest.json"))
+  r <- .run_update(dir, down = "archive.rds$")
+  expect_equal(r$status, 0L, info = paste(r$out, collapse = "\n"))
+  expect_match(r$out, "^::warning::.*archive.rds", all = FALSE)
+  expect_equal(.db_query(dir, "SELECT version, previous_version FROM package_versions
+                               WHERE event_type = 'updated'"),
+               data.frame(version = "3.6.6", previous_version = "3.6.5"))
+  expect_equal(.db_query(dir, "SELECT version FROM package_version_history
+                               WHERE package = 'cli'")$version, "3.6.6")
+})
+
+test_that("before the first fill, an index that cannot be read stops the update", {
+  dir <- withr::local_tempdir()
+  expect_equal(.run_update(dir)$status, 0L)
+  .db_execute(dir, "CREATE TABLE version_history_backfill (package TEXT PRIMARY KEY, crawled_at TEXT)")
   before <- .db_query(dir, "SELECT * FROM packages")
   r <- .run_update(dir, down = "archive.rds$")
   expect_equal(r$status, 1L)
-  expect_match(r$out, "ERROR: .*archive.rds", all = FALSE)
+  expect_match(r$out, "^ERROR: .*archive.rds", all = FALSE)
   expect_equal(.db_query(dir, "SELECT * FROM packages"), before)
+})
+
+# cli as a package that left CRAN before events were recorded and is back.
+.cli_returns <- function(dir) {
+  .db_execute(dir, "DELETE FROM packages WHERE name = 'cli'",
+              "DELETE FROM package_versions WHERE package = 'cli'")
+}
+
+.cli_events <- function(dir) .db_query(dir, "
+  SELECT version, event_type, previous_version, detected_at, published
+    FROM package_versions WHERE package = 'cli' ORDER BY detected_at")
+
+test_that("the archive is added before the events, so a returning package has its first release", {
+  dir <- withr::local_tempdir()
+  expect_equal(.run_update(dir)$status, 0L)
+  .cli_returns(dir)
+  index <- file.path(dir, "archive.rds")
+  saveRDS(.archive_index, index)
+  expect_equal(.run_update(dir, archive = index)$status, 0L)
+  expect_equal(.cli_events(dir)[1:3], data.frame(
+    version = c("2.0.1", "3.6.5", "3.6.6"), event_type = c("new", "updated", "updated"),
+    previous_version = c(NA, "2.0.1", "3.6.5")))
+})
+
+test_that("a returning package gets the same events in an update without the index", {
+  dir <- withr::local_tempdir()
+  index <- file.path(dir, "archive.rds")
+  saveRDS(.archive_index, index)
+  expect_equal(.run_update(dir, archive = index)$status, 0L)
+  .cli_returns(dir)
+  other <- withr::local_tempdir()
+  file.copy(file.path(dir, "feed.db"), other)
+
+  expect_equal(.run_update(dir, archive = index)$status, 0L)
+  expect_equal(.run_update(other, down = "archive.rds$")$status, 0L)
+  expect_equal(nrow(.cli_events(dir)), 3L)
+  expect_equal(.cli_events(other), .cli_events(dir))
+
+  # The next update that reads the index changes no event.
+  expect_equal(.run_update(other, archive = index)$status, 0L)
+  expect_equal(.cli_events(other), .cli_events(dir))
 })

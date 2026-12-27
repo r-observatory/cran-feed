@@ -324,6 +324,8 @@ seed_events_for_first_sighted <- function(con, pkgs, today, min_age_days = 30L) 
 #                               every release of a package that left CRAN.
 #
 # So a release that came and went while no update ran is found by the next one.
+# A list that cannot be used is left to the next update, see
+# read_archived_releases().
 # ---------------------------------------------------------------------------
 
 #' Parse a size as CRAN's directory index writes it ("4.7K", "901K", "6.1M")
@@ -449,7 +451,16 @@ download_archive_index <- function() {
 #' `published` is the file's day by the clock in Vienna, which is what CRAN's
 #' listings show. A file in a subfolder is left out, such as
 #' "calibFit/Ancestry/calib_2.0.1.tar.gz" or "relax/Old/relax_1.00.tar.gz".
+#' An index of another form is an error that says what is wrong with it.
 archive_releases <- function(index) {
+  wrong <- function(...) stop("CRAN's archive index has an unexpected form: ", ..., call. = FALSE)
+  if (!is.list(index) || is.null(names(index))) wrong("it is not a list of packages")
+  is_files <- vapply(index, function(x) is.data.frame(x) && all(c("size", "mtime") %in% names(x)),
+                     logical(1))
+  if (!all(is_files)) {
+    wrong("its entry for ", names(index)[!is_files][1],
+          " is not a table of files with size and mtime")
+  }
   column <- function(read) unlist(lapply(index, read), use.names = FALSE)
   pkg    <- rep(names(index), vapply(index, nrow, integer(1)))
   path   <- column(rownames)
@@ -461,7 +472,51 @@ archive_releases <- function(index) {
     published = format(mtime, "%Y-%m-%d", tz = "Europe/Vienna"),
     size_kb = round(column(function(files) files$size) / 1024, 1),
     stringsAsFactors = FALSE)
-  releases[startsWith(path, prefix) & endsWith(path, ".tar.gz"), ]
+  releases <- releases[startsWith(path, prefix) & endsWith(path, ".tar.gz"), ]
+  if (nrow(releases) == 0L) {
+    wrong("none of its ", length(path), " files is named <package>/<package>_<version>.tar.gz")
+  }
+  releases
+}
+
+#' Whether CRAN's archive has been added to package_version_history before. The
+#' first update that does so drops version_history_backfill, which releases up
+#' to December 2026 carry.
+archive_added_before <- function(con) {
+  !DBI::dbExistsTable(con, "version_history_backfill") && history_rows(con) > 0
+}
+
+history_rows <- function(con) {
+  if (!DBI::dbExistsTable(con, "package_version_history")) return(0L)
+  DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM package_version_history")$n
+}
+
+#' The releases in CRAN's archive, for add_archived_releases(), or NULL and a
+#' warning in the log when its index cannot be read or cannot be whole.
+#'
+#' Old releases can wait for the next update that reads the index. An event no
+#' update records is lost, so the update goes on without them. Only before the
+#' archive was first added is it an error: the table then lacks the old releases
+#' of packages that left CRAN, and one that returns would be recorded as new.
+#'
+#' An index with fewer than 95% of the older releases in the table is not whole.
+#' CRAN hardly ever removes a file: of 177,631 releases recorded by December
+#' 2026 it had removed 14. The table's older releases are its rows less one for
+#' each of the `n_current` packages on CRAN.
+read_archived_releases <- function(con, n_current, read = read_archive_index) {
+  tryCatch({
+    releases <- archive_releases(read())
+    older <- history_rows(con) - n_current
+    if (nrow(releases) < 0.95 * older) {
+      stop("CRAN's archive index is not whole: it lists ", nrow(releases),
+           " releases, the table has ", older, " older ones", call. = FALSE)
+    }
+    releases
+  }, error = function(e) {
+    if (!archive_added_before(con)) stop(e)
+    cat("::warning::No older releases added. ", conditionMessage(e), "\n", sep = "")
+    NULL
+  })
 }
 
 #' Add the releases package_version_history does not have. A release it has

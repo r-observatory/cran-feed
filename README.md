@@ -169,13 +169,17 @@ Every update reads both of CRAN's lists whole, with one request each:
   table already has keeps its row as it is.
 
 So a release that came and went while no update ran is added by the next one.
+When the archive's index cannot be used, older releases wait for the next update
+that can use it; events and current releases are recorded as always.
 Releases added this way get no event in `package_versions`.
 
 Left out are the few files CRAN keeps in subfolders of a package's archive (37
 on 2026-12-27), such as `calibFit/Ancestry/calib_2.0.1.tar.gz`. A few rows are
 for releases whose file CRAN has since removed.
 
-`complete` in `manifest.json` is true when the update read both lists.
+`complete` in `manifest.json` is true when the update could use both lists. The
+index of the archive counts as unusable when it cannot be read, has another form
+than expected, or lists fewer than 95% of the older releases in the table.
 
 ### data_dictionary
 
@@ -187,7 +191,7 @@ A run starts every 6 hours, at 00:00, 06:00, 12:00 and 18:00 UTC, and publishes 
 
 To see how fresh the data is, read `generated_at` in [manifest.json](https://github.com/r-observatory/cran-feed/releases/latest/download/manifest.json), which also lists the rows per table and the size and sha256 of `feed.db`.
 
-For maintainers: the update reads the index of CRAN's archive before it records events, so a package that is listed for the first time but was released long ago gets its real first release as its first event. A read that fails is tried again a few times with a longer wait each time. If the index still cannot be read the update stops before it changes anything, and the next one tries again.
+For maintainers: the update reads the index of CRAN's archive before it records events, so a package that is listed for the first time but was released long ago gets its real first release as its first event. A read that fails is tried again a few times with a longer wait each time. If the index still cannot be used, the update puts a warning in its log, goes on without it and publishes `complete: false`. Only an update on a `feed.db` that never had the archive added stops there, before it changes anything: it would record a package that returns to CRAN as new.
 
 ## License
 

@@ -15,8 +15,7 @@ test_that("the run publishes a description of every table and column", {
   withr::defer(DBI::dbDisconnect(con))
   expect_setequal(setdiff(DBI::dbListTables(con), "sqlite_sequence"),
                   c("packages", "package_versions", "reverse_dependencies",
-                    "package_version_history", "version_history_backfill",
-                    "version_history_backfill_state", "data_dictionary"))
+                    "package_version_history", "data_dictionary"))
   expect_equal(dictionary_problems(con, rows), character(0))
   expect_equal(DBI::dbReadTable(con, "data_dictionary"), rows)
   m <- jsonlite::fromJSON(file.path(dir, "manifest.json"), simplifyVector = FALSE)

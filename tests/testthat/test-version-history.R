@@ -1,16 +1,10 @@
-# package_version_history: what keeps it current.
+# package_version_history: what keeps it whole.
 #
-# The table froze at 2026-03-10. The obvious reading is "nobody pressed the
-# workflow_dispatch button", but that is only half of it: the fetcher decides
-# what to do by PACKAGE, not by (package, version) -
-#
-#   todo <- setdiff(cran_packages, already_done)
-#
-# so once a package has any row at all it is never looked at again. Pressing the
-# button daily for five months would still not have recorded a single new
-# release of an existing package. These tests pin both halves: the per-package
-# skip is right for the expensive archive crawl and wrong for everything else,
-# and the cheap src/contrib snapshot has to be applied unconditionally.
+# The table stood still from 2026-03-10 to 2026-08-15, because its only writer
+# walked CRAN's archive package by package and skipped every package it had
+# seen before. Since then each update has recorded the current releases, and
+# now each one also reads CRAN's index of its whole archive, so a release that
+# came and went while no update ran is found by the next one.
 
 test_that("parse_size_kb reads the units CRAN's listing actually uses", {
   expect_equal(parse_size_kb("204K"), 204)
@@ -46,8 +40,8 @@ test_that("parse_cran_listing returns NULL when nothing on the page matches", {
   expect_null(parse_cran_listing(c("<html>", "<h1>Index of /src/contrib</h1>", "</html>")))
 })
 
-# A feed.db carrying the state the real one is in: abc was crawled long ago and
-# is recorded up to 2.2.1, AATtools up to 0.0.2. Both have since released.
+# A feed.db in which abc is recorded up to 2.2.1 and AATtools up to 0.0.2. Both
+# have since released.
 vh_db <- function() {
   tmp <- tempfile(fileext = ".db")
   con <- DBI::dbConnect(RSQLite::SQLite(), tmp)
@@ -62,27 +56,9 @@ vh_db <- function() {
   tmp
 }
 
-test_that("the archive backfill still skips packages it has already crawled", {
-  # The per-package skip is CORRECT here: re-walking src/contrib/Archive/<pkg>/
-  # is one HTTP request per package plus a 0.25s sleep, and old releases are
-  # immutable, so there is nothing to gain by doing it twice.
-  todo <- archive_backfill_todo(
-    cran_packages = c("abc", "AATtools", "brandNew", "alsoNew"),
-    already_done  = c("abc", "AATtools"),
-    limit         = 500L)
-  expect_setequal(todo, c("alsoNew", "brandNew"))
-})
-
-test_that("the archive backfill honours its per-run cap deterministically", {
-  todo <- archive_backfill_todo(
-    cran_packages = c("d", "c", "b", "a"), already_done = character(), limit = 2L)
-  expect_equal(todo, c("a", "b"))
-})
-
 test_that("refreshing current versions records a new release of a KNOWN package", {
   # The regression the freeze is made of. abc 2.2.2 and AATtools 0.0.3 are on
-  # CRAN today; both packages are already in the table, so the archive path will
-  # never revisit them. The contrib snapshot must be applied regardless.
+  # CRAN today, and both packages are already in the table.
   db <- vh_db()
   on.exit(unlink(db))
   con <- DBI::dbConnect(RSQLite::SQLite(), db)
@@ -164,153 +140,126 @@ test_that("ensure_version_history is safe to call on a database that already has
     DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM package_version_history")$n, 4L)
 })
 
-# --- which archives have been crawled is its own fact ----------------------
-#
-# The backfill used to infer "already crawled this package's archive" from "this
-# package has a row in package_version_history". That inference only held while
-# the ONLY writer was the backfill itself. Now that update.R records the current
-# release of every package every cycle, the inference would say every package is
-# crawled and the backfill would stall forever, having walked ~23k of CRAN's
-# ~33k. So the crawl records what it walked, explicitly.
+# --- CRAN's index of its whole archive --------------------------------------
 
-test_that("backfill state seeds itself once from the packages already in the table", {
-  # Migration: at the moment the state table appears, the set it must hold is
-  # exactly the set the old inference would have produced.
+# Entries of CRAN's Meta/archive.rds, with the real sizes and times (UTC).
+.archive_index <- list(
+  calibFit = archive_entry(c("calibFit/Ancestry/calib_2.0.1.tar.gz",
+                             "calibFit/calibFit_2.1.0.tar.gz"),
+                           c(370298, 511322), c("2009-07-18 15:40:32", "2011-01-26 06:28:28")),
+  cli      = archive_entry(c("cli/cli_2.0.1.tar.gz", "cli/cli_3.6.5.tar.gz"),
+                           c(111914, 640240), c("2020-01-08 23:01:47", "2025-04-23 13:50:07")),
+  cpp11    = archive_entry("cpp11/cpp11_0.5.2-2.tar.gz", 280850, "2026-01-06 12:36:11"),
+  relax    = archive_entry("relax/Old/relax_1.00.tar.gz", 1000, "2005-06-24 15:56:12"))
+
+test_that("archive_releases gives each release the date and size CRAN's listing has", {
+  got <- archive_releases(.archive_index["cli"])
+  expect_equal(got, data.frame(
+    package = "cli", version = c("2.0.1", "3.6.5"),
+    published = c("2020-01-09", "2025-04-23"),   # by the clock in Vienna
+    size_kb = c(109.3, 625.2), stringsAsFactors = FALSE))
+})
+
+test_that("archive_releases leaves out the files CRAN keeps in subfolders", {
+  got <- archive_releases(.archive_index)
+  expect_equal(paste(got$package, got$version),
+               c("calibFit 2.1.0", "cli 2.0.1", "cli 3.6.5", "cpp11 0.5.2-2"))
+})
+
+test_that("the archive adds the releases that are missing and changes none that are there", {
   db <- vh_db()
   on.exit(unlink(db))
   con <- DBI::dbConnect(RSQLite::SQLite(), db)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
+  recorded <- function(where) DBI::dbGetQuery(con, paste("
+    SELECT * FROM package_version_history WHERE", where, "ORDER BY package, version"))
+  before <- recorded("TRUE")
 
-  ensure_backfill_state(con)
-  expect_setequal(backfill_crawled(con), c("abc", "AATtools"))
+  # abc 2.2.1 was replaced by 2.2.1.1 and that by 2.2.2 while no update ran.
+  # 2.2.0 and 2.2.1 have another date and size here than in the table.
+  releases <- archive_releases(list(
+    abc  = archive_entry(paste0("abc/abc_", c("2.2.0", "2.2.1", "2.2.1.1"), ".tar.gz"),
+                         c(1024, 2048, 3072), rep("2026-04-02 13:48:54", 3)),
+    gone = archive_entry("gone/gone_0.1.tar.gz", 4096, "2012-05-01 10:00:00")))
+  expect_equal(add_archived_releases(con, releases), 2L)
+
+  new <- "(package = 'gone' OR version = '2.2.1.1')"
+  expect_equal(recorded(paste("NOT", new)), before)
+  expect_equal(recorded(new), data.frame(
+    package = c("abc", "gone"), version = c("2.2.1.1", "0.1"),
+    published = c("2026-04-02", "2012-05-01"), size_kb = c(3, 4), source = "cran",
+    stringsAsFactors = FALSE))
+  expect_equal(add_archived_releases(con, releases), 0L)
 })
 
-test_that("a refresh after the seed does not make new packages look crawled", {
-  # The regression this table exists to prevent. brandNew appears in the
-  # contrib snapshot, so it gains a package_version_history row, but its ARCHIVE
-  # has never been walked and it must stay on the todo list.
-  db <- vh_db()
-  on.exit(unlink(db))
-  con <- DBI::dbConnect(RSQLite::SQLite(), db)
-  on.exit(DBI::dbDisconnect(con), add = TRUE)
-
-  ensure_backfill_state(con)
-  refresh_current_versions(con, parse_cran_listing(c(
-    contrib_line("abc", "2.2.2", "2024-06-01", "204K"),
-    contrib_line("brandNew", "1.0", "2026-08-01", "12K"))))
-
-  expect_true("brandNew" %in%
-    DBI::dbGetQuery(con, "SELECT DISTINCT package FROM package_version_history")$package)
-  expect_false("brandNew" %in% backfill_crawled(con))
-  expect_equal(
-    archive_backfill_todo(c("abc", "AATtools", "brandNew"), backfill_crawled(con), 500L),
-    "brandNew")
+test_that("read_archive_index tries again after a failure, each time a little later", {
+  seen <- new.env()
+  read <- function() {
+    seen$n <- length(seen$slept) + 1L
+    switch(seen$n, stop("timed out"), warning("HTTP status was '503 Service Unavailable'"),
+           .archive_index)
+  }
+  nap <- function(s) seen$slept <- c(seen$slept, s)
+  said <- testthat::capture_messages(got <- read_archive_index(read, sleep = nap))
+  expect_equal(got, .archive_index)
+  expect_equal(seen$slept, c(5, 15))
+  expect_match(said[1], "archive.rds: timed out. Trying again in 5s")
+  expect_match(said[2], "503 Service Unavailable.*15s")
 })
 
-test_that("the seed happens once and does not re-widen on later calls", {
-  db <- vh_db()
-  on.exit(unlink(db))
-  con <- DBI::dbConnect(RSQLite::SQLite(), db)
-  on.exit(DBI::dbDisconnect(con), add = TRUE)
-
-  ensure_backfill_state(con)
-  refresh_current_versions(con, parse_cran_listing(
-    contrib_line("brandNew", "1.0", "2026-08-01", "12K")))
-  ensure_backfill_state(con)   # a later run must not re-seed from the wider table
-
-  expect_setequal(backfill_crawled(con), c("abc", "AATtools"))
+test_that("read_archive_index gives up after the last wait", {
+  seen <- new.env()
+  nap <- function(s) seen$slept <- c(seen$slept, s)
+  expect_error(suppressMessages(read_archive_index(function() stop("timed out"), sleep = nap)),
+               "Could not read .*archive.rds: timed out")
+  expect_equal(seen$slept, c(5, 15, 45))
 })
 
-test_that("mark_backfilled records a crawl and is idempotent", {
-  db <- vh_db()
-  on.exit(unlink(db))
-  con <- DBI::dbConnect(RSQLite::SQLite(), db)
-  on.exit(DBI::dbDisconnect(con), add = TRUE)
+# --- the whole update -------------------------------------------------------
 
-  ensure_backfill_state(con)
-  mark_backfilled(con, c("brandNew", "alsoNew"))
-  mark_backfilled(con, c("brandNew"))
+test_that("an update fills in old releases without an event for any of them", {
+  dir <- withr::local_tempdir()
+  expect_equal(.run_update(dir)$status, 0L)
+  events <- .db_query(dir, "SELECT * FROM package_versions ORDER BY id")
+  # The tables of the walk this replaced, as the last release still has them.
+  con <- DBI::dbConnect(RSQLite::SQLite(), file.path(dir, "feed.db"))
+  DBI::dbExecute(con, "CREATE TABLE version_history_backfill (package TEXT PRIMARY KEY, crawled_at TEXT)")
+  DBI::dbExecute(con, "CREATE TABLE version_history_backfill_state (key TEXT PRIMARY KEY, value TEXT)")
+  DBI::dbDisconnect(con)
 
-  expect_setequal(backfill_crawled(con), c("abc", "AATtools", "brandNew", "alsoNew"))
-  expect_equal(
-    archive_backfill_todo(c("abc", "brandNew", "alsoNew", "third"), backfill_crawled(con), 500L),
-    "third")
+  index <- file.path(dir, "archive.rds")
+  saveRDS(.archive_index, index)
+  r <- .run_update(dir, archive = index)
+  expect_equal(r$status, 0L, info = paste(r$out, collapse = "\n"))
+
+  # cli is on CRAN and has events, calibFit and cpp11 are not in this CRAN.
+  history <- .db_query(dir, "SELECT package, version FROM package_version_history ORDER BY 1, 2")
+  expect_equal(paste(history$package, history$version),
+               c("calibFit 2.1.0", "cli 2.0.1", "cli 3.6.5", "cli 3.6.6", "cpp11 0.5.2-2",
+                 "gone 0.1"))
+  expect_equal(.db_query(dir, "SELECT * FROM package_versions ORDER BY id"), events)
+  notes <- readLines(file.path(dir, "release_notes.md"))
+  expect_true(all(c("| New packages | 0 |", "| Updated packages | 0 |",
+                    "| Removed packages | 0 |", "| Listed with earlier releases | 0 |") %in% notes))
+  tables <- .db_query(dir, "SELECT name FROM sqlite_master WHERE type = 'table'")$name
+  expect_false(any(grepl("backfill", tables)))
 })
 
-test_that("mark_backfilled tolerates an empty crawl", {
-  db <- vh_db()
-  on.exit(unlink(db))
-  con <- DBI::dbConnect(RSQLite::SQLite(), db)
-  on.exit(DBI::dbDisconnect(con), add = TRUE)
-  ensure_backfill_state(con)
-  expect_equal(mark_backfilled(con, character()), 0L)
-  expect_setequal(backfill_crawled(con), c("abc", "AATtools"))
+test_that("the manifest says complete only when both of CRAN's lists were read", {
+  dir <- withr::local_tempdir()
+  complete <- function() jsonlite::fromJSON(file.path(dir, "manifest.json"))$complete
+  expect_equal(.run_update(dir)$status, 0L)
+  expect_true(complete())
+  expect_equal(.run_update(dir, down = "src/contrib/$")$status, 0L)
+  expect_false(complete())
 })
 
-test_that("backfill state on a database with no history yet starts empty", {
-  tmp <- tempfile(fileext = ".db")
-  on.exit(unlink(tmp))
-  con <- DBI::dbConnect(RSQLite::SQLite(), tmp)
-  on.exit(DBI::dbDisconnect(con), add = TRUE)
-
-  ensure_backfill_state(con)
-  expect_equal(length(backfill_crawled(con)), 0L)
-})
-
-test_that("a seed that found nothing is not repeated against a refreshed table", {
-  # The rebuilt-from-scratch case, which is not hypothetical: update.yml's
-  # "Download previous database" step is continue-on-error, and a release-asset
-  # download that fails is the incident that reset cran-queue and cost it 323k
-  # snapshots. When it happens here, feed.db starts empty and:
-  #
-  #   cycle N    package_version_history is empty, so the seed has nothing to
-  #              copy; the refresh then records the current release of every
-  #              package on CRAN
-  #   cycle N+1  the seed must NOT run again. It would now copy that full table
-  #              and mark every package as crawled, and the archive backfill
-  #              would have nothing to do, forever, without an error.
-  #
-  # "Nobody has seeded yet" and "the seed ran and found nothing" are different
-  # facts and a row count cannot tell them apart.
-  tmp <- tempfile(fileext = ".db")
-  on.exit(unlink(tmp))
-  con <- DBI::dbConnect(RSQLite::SQLite(), tmp)
-  on.exit(DBI::dbDisconnect(con), add = TRUE)
-  ensure_version_history(con)
-
-  ensure_backfill_state(con)
-  expect_equal(length(backfill_crawled(con)), 0L)
-
-  refresh_current_versions(con, parse_cran_listing(c(
-    contrib_line("AATtools", "0.0.3", "2025-02-01", "247K"),
-    contrib_line("abc", "2.2.2", "2024-06-01", "204K"),
-    contrib_line("zoo", "1.8-14", "2025-11-01", "901K"))))
-
-  ensure_backfill_state(con)
-  expect_equal(length(backfill_crawled(con)), 0L)
-  expect_setequal(
-    archive_backfill_todo(c("AATtools", "abc", "zoo"), backfill_crawled(con), 500L),
-    c("AATtools", "abc", "zoo"))
-})
-
-test_that("a database seeded before the marker existed is not re-seeded", {
-  # Upgrade path: version_history_backfill already holds packages, from a seed
-  # or from a crawl, but nothing recorded that a seed happened. Rows there are
-  # themselves evidence, so the marker is written and the seed is skipped rather
-  # than run a second time against a table the refresh has since grown.
-  db <- vh_db()
-  on.exit(unlink(db))
-  con <- DBI::dbConnect(RSQLite::SQLite(), db)
-  on.exit(DBI::dbDisconnect(con), add = TRUE)
-
-  DBI::dbExecute(con, "
-    CREATE TABLE version_history_backfill (package TEXT PRIMARY KEY, crawled_at TEXT)")
-  DBI::dbExecute(con, "
-    INSERT INTO version_history_backfill (package, crawled_at) VALUES ('abc', NULL)")
-
-  refresh_current_versions(con, parse_cran_listing(
-    contrib_line("brandNew", "1.0", "2026-08-01", "12K")))
-  ensure_backfill_state(con)
-
-  expect_setequal(backfill_crawled(con), "abc")
+test_that("an archive index that cannot be read stops the update before it writes", {
+  dir <- withr::local_tempdir()
+  expect_equal(.run_update(dir)$status, 0L)
+  before <- .db_query(dir, "SELECT * FROM packages")
+  r <- .run_update(dir, down = "archive.rds$")
+  expect_equal(r$status, 1L)
+  expect_match(r$out, "ERROR: .*archive.rds", all = FALSE)
+  expect_equal(.db_query(dir, "SELECT * FROM packages"), before)
 })

@@ -129,6 +129,17 @@ rownames(cran_db) <- cran_db$Package
 # Current package names from available.packages
 current_names <- as.character(ap[, "Package"])
 
+# NULL when the index cannot be used, which stops the run only as long as the
+# archive has never been added.
+cat("Reading CRAN's archive index ...\n")
+archived <- tryCatch(
+  read_archived_releases(con, length(current_names)),
+  error = function(e) {
+    message("ERROR: ", conditionMessage(e))
+    quit(status = 1)
+  }
+)
+
 # ---------------------------------------------------------------------------
 # Load previous state from DB
 # ---------------------------------------------------------------------------
@@ -188,10 +199,20 @@ insert_event <- function(pkg, version, event_type, previous_version = NA,
                   removal_reason, now, published))
 }
 
+# The releases in CRAN's archive that package_version_history lacks. They are
+# old, so they get no event. They come first, because the events of a package
+# listed for the first time are made from its history.
+if (!is.null(archived)) {
+  n_archived <- add_archived_releases(con, archived)
+  cat("Older releases added to package_version_history:", n_archived, "of", nrow(archived), "\n")
+  # The working list of the walk that read the archive before. While it is
+  # there, archive_added_before() is FALSE.
+  invisible(dbExecute(con, "DROP TABLE IF EXISTS version_history_backfill"))
+  invisible(dbExecute(con, "DROP TABLE IF EXISTS version_history_backfill_state"))
+}
+
 # A package listed for the first time that was released long ago (kept out
 # until now by a listing filter) gets its history as events, not a "new" one.
-# Its CRAN archive is read first if never walked; a read that keeps failing
-# stops the run.
 seeded_pkgs <- seed_events_for_first_sighted(con, current_versions[new_pkgs],
                                              as.Date(substr(now, 1, 10)))
 new_pkgs <- setdiff(new_pkgs, seeded_pkgs)
@@ -367,29 +388,14 @@ tryCatch({
 # Refresh current-version tarball sizes (package_version_history)
 # ---------------------------------------------------------------------------
 # One request to CRAN's /src/contrib/ index returns the version, date and
-# COMPRESSED tarball size of the current release of every package CRAN ships,
-# which is the whole of what this table needs to stay current. Doing it here,
-# every cycle, rather than in the archive backfill: the backfill skips any
-# package it has already crawled, so it structurally cannot record a new release
-# of an established package, which is how the table came to be frozen from
-# 2026-03-10 until this ran.
+# COMPRESSED tarball size of the current release of every package CRAN ships.
 #
 # Deliberately non-fatal. A CRAN blip or a layout change must not fail an
 # otherwise good feed update, and refresh_current_versions() only ever inserts
 # or corrects rows, so the worst case is a cycle that changes nothing.
 cat("Refreshing current-version tarball sizes ...\n")
+current_read <- FALSE
 tryCatch({
-  # Ordering matters on the one cycle that seeds: the archive backfill's record
-  # of which packages it has walked is copied from package_version_history the
-  # first time it is asked for, so it has to be captured BEFORE the snapshot
-  # below adds a row for every package on CRAN. Otherwise the backfill would
-  # conclude it had already crawled all of them and stop ~10k packages short.
-  # Every later cycle finds the seed marker in version_history_backfill_state
-  # and copies nothing, which is what keeps a from-scratch rebuild (the download
-  # step above is continue-on-error) from seeding a second time off a table this
-  # refresh has since filled.
-  ensure_backfill_state(con)
-
   contrib_file <- tempfile(fileext = ".html")
   on.exit(unlink(contrib_file), add = TRUE)
   download.file("https://cran.r-project.org/src/contrib/",
@@ -398,10 +404,9 @@ tryCatch({
   if (is.null(current)) {
     cat("  -> No tarball rows parsed from the index; leaving the table as it was.\n")
   } else {
-    pvh_before <- if (dbExistsTable(con, "package_version_history")) {
-      dbGetQuery(con, "SELECT COUNT(*) AS n FROM package_version_history")$n
-    } else 0L
+    pvh_before <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM package_version_history")$n
     refresh_current_versions(con, current)
+    current_read <- TRUE
     pvh_after <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM package_version_history")$n
     cat("  -> Snapshot of", nrow(current), "current tarballs applied;",
         pvh_after - pvh_before, "releases newly recorded (",
@@ -484,20 +489,15 @@ dbDisconnect(con)
 
 # complete = the DB holds the full, non-partial dataset. This run always
 # rebuilds `packages` and `reverse_dependencies` in full and carries the
-# complete accumulated `package_versions` event log. `package_version_history`
-# is the one table that stays partial: the step above keeps the CURRENT release
-# of every package current, but the historical archive behind it is filled in
-# incrementally by seed-version-history.yml's `--limit`-capped runs and has
-# never covered every package. So complete is derived rather than hardcoded:
-# FALSE whenever `package_version_history` is present, which after this change
-# means every run that has the table. It is a standing statement that the
-# archive backfill is incomplete, not a claim about the rest of the DB, and it
-# is the same value this pipeline has emitted since the table first appeared.
-# Freshness is tracked separately via the manifest's generated_at and the
-# db_sha256 fingerprint. publish_manifest() derives it, and first refuses a run
-# that lost history the previous release had.
+# complete accumulated `package_versions` event log. What it can lack are rows of
+# `package_version_history`: current releases when /src/contrib/ could not be
+# read, older ones when the archive index could not. Freshness is tracked
+# separately via the manifest's generated_at and the db_sha256 fingerprint.
+# publish_manifest() first refuses a run that lost history the previous release
+# had.
 manifest_path <- file.path(dirname(db_path), "manifest.json")
-core <- publish_manifest(db_path, prior_manifest, manifest_path)
+core <- publish_manifest(db_path, prior_manifest, manifest_path,
+                         complete = current_read && !is.null(archived))
 cat("  -> Wrote", manifest_path, "with sha256", core$db_sha256, "\n")
 
 cat("Done. DB size:", db_size_mb, "MB\n")

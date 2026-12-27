@@ -1,10 +1,9 @@
 # Retention: a run may not publish less than the release it started from.
 
-# A feed.db carrying the three accumulating tables, finalized the way update.R
+# A feed.db carrying the two accumulating tables, finalized the way update.R
 # finalizes it (WAL checkpointed into the single file, connection closed).
 build_retention_db <- function(events = c("2026-03-09T00:00:00Z", "2026-07-01T00:00:00Z"),
-                               published = c("1997-10-08", "2026-07-01"),
-                               crawled = c("pkgA", "pkgB")) {
+                               published = c("1997-10-08", "2026-07-01")) {
   tmp <- tempfile(fileext = ".db")
   con <- dbConnect(SQLite(), tmp)
   dbExecute(con, "PRAGMA journal_mode=WAL")
@@ -14,7 +13,6 @@ build_retention_db <- function(events = c("2026-03-09T00:00:00Z", "2026-07-01T00
       event_type TEXT NOT NULL, previous_version TEXT, removal_reason TEXT,
       detected_at TEXT NOT NULL, published TEXT)")
   ensure_version_history(con)
-  dbExecute(con, "CREATE TABLE version_history_backfill (package TEXT PRIMARY KEY, crawled_at TEXT)")
   if (length(events)) {
     dbWriteTable(con, "package_versions", data.frame(
       package = paste0("p", seq_along(events)), version = "1.0", event_type = "new",
@@ -24,10 +22,6 @@ build_retention_db <- function(events = c("2026-03-09T00:00:00Z", "2026-07-01T00
     dbWriteTable(con, "package_version_history", data.frame(
       package = paste0("p", seq_along(published)), version = "1.0",
       published = published, stringsAsFactors = FALSE), append = TRUE)
-  }
-  if (length(crawled)) {
-    dbWriteTable(con, "version_history_backfill", data.frame(
-      package = crawled, crawled_at = "2026-08-15", stringsAsFactors = FALSE), append = TRUE)
   }
   dbExecute(con, "PRAGMA wal_checkpoint(TRUNCATE)")
   dbDisconnect(con)
@@ -45,8 +39,6 @@ test_that("feed_coverage reports rows and reach for each accumulating table", {
                list(rows = 2L, min = "2026-03-09T00:00:00Z", max = "2026-07-01T00:00:00Z"))
   expect_equal(cov$package_version_history,
                list(rows = 2L, min = "1997-10-08", max = "2026-07-01"))
-  # Nothing dates the backfill's record, so only its size is declared.
-  expect_equal(cov$version_history_backfill, list(rows = 2L))
 })
 
 test_that("feed_coverage skips accumulating tables the database does not have", {
@@ -60,7 +52,7 @@ test_that("feed_coverage skips accumulating tables the database does not have", 
 })
 
 test_that("a genuine cold start has nothing to be checked against", {
-  db <- build_retention_db(events = character(0), published = character(0), crawled = character(0))
+  db <- build_retention_db(events = character(0), published = character(0))
   on.exit(unlink(db))
 
   expect_identical(retention_violations(feed_coverage(db), NULL), character(0))
@@ -92,26 +84,34 @@ test_that("shrinking, sliding forward and vanishing are each reported", {
                fixed = TRUE)
 
   gone <- feed_coverage(before)
-  gone$version_history_backfill <- NULL
+  gone$package_version_history <- NULL
   expect_match(retention_violations(gone, prior),
-               "version_history_backfill fell from 2 rows to 0", fixed = TRUE)
+               "package_version_history fell from 2 rows to 0", fixed = TRUE)
 })
 
 test_that("manifests without coverage are checked through their table counts", {
   # Every release before this change carries `tables` only. A run rebuilt from
   # empty must still be caught against them, not pass because `coverage` is
   # absent.
-  db <- build_retention_db(events = rep("2026-10-30T00:00:00Z", 3L), published = "2026-10-30",
-                           crawled = character(0))
+  db <- build_retention_db(events = rep("2026-10-30T00:00:00Z", 3L), published = "2026-10-30")
   on.exit(unlink(db))
   prior <- list(tables = list(package_versions = 177517L, package_version_history = 173615L,
-                              version_history_backfill = 23796L, packages = 25606L))
+                              packages = 25606L))
 
   v <- retention_violations(feed_coverage(db), prior)
 
-  expect_length(v, 3L)
+  expect_length(v, 2L)
   expect_match(v[1], "package_versions fell from 177517 rows to 3", fixed = TRUE)
-  expect_match(v[3], "version_history_backfill fell from 23796 rows to 0", fixed = TRUE)
+  expect_match(v[2], "package_version_history fell from 173615 rows to 1", fixed = TRUE)
+})
+
+test_that("a table this pipeline no longer keeps does not hold a run up", {
+  # Releases up to December 2026 list the walked packages in their coverage.
+  db <- build_retention_db()
+  on.exit(unlink(db))
+  prior <- list(coverage = c(feed_coverage(db), list(version_history_backfill = list(rows = 24468L))),
+                tables = list(version_history_backfill = 24468L))
+  expect_identical(retention_violations(feed_coverage(db), prior), character(0))
 })
 
 test_that("publish_manifest writes coverage for the next run to be held to", {
@@ -119,11 +119,11 @@ test_that("publish_manifest writes coverage for the next run to be held to", {
   manifest <- tempfile(fileext = ".json")
   on.exit(unlink(c(db, manifest)))
 
-  core <- publish_manifest(db, NULL, manifest)
+  core <- publish_manifest(db, NULL, manifest, complete = FALSE)
 
   m <- jsonlite::fromJSON(manifest, simplifyVector = FALSE)
   expect_equal(m$coverage$package_versions$rows, 2L)
-  expect_equal(m$coverage$version_history_backfill$rows, 2L)
+  expect_equal(m$coverage$package_version_history$rows, 2L)
   expect_false(m$complete)
   expect_equal(m$db_sha256, core$db_sha256)
   # What it writes is what the next run reads back as its prior.
@@ -138,7 +138,8 @@ test_that("publish_manifest refuses a run that lost history and writes nothing",
   on.exit(unlink(c(before, after, manifest)))
 
   expect_error(
-    capture.output(publish_manifest(after, list(coverage = feed_coverage(before)), manifest)),
+    capture.output(publish_manifest(after, list(coverage = feed_coverage(before)), manifest,
+                                    complete = TRUE)),
     "retention check failed")
   expect_false(file.exists(manifest))
 })
